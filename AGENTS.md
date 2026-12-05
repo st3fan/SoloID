@@ -17,4 +17,7 @@ This repository uses **Stefan's Development Lifecycle**, the user-installed Code
 
 ## Project-specific agent guidance
 
-Add repository-specific build/test commands, architecture constraints, security boundaries, and operational safeguards here. This section is never overwritten by `$sdlc bootstrap`.
+- `cmd/soloid` owns the CLI and process lifecycle; `internal/soloid` owns configuration, OIDC, authentication, and embedded UI assets. `deploy` and `Dockerfile` own container packaging. Run development commands from the repository root.
+- Follow the security boundaries and validation commands in `TECHNOLOGY.md`; use `README.md` for operator setup and deployment. `PLAN.md` is the existing project-wide design record, not a home for new feature work plans.
+- Treat `deploy/config/` as operator-owned. Never overwrite live configuration or copy its credentials into fixtures. `scripts/fixture-config` creates disposable test credentials, not deployment defaults.
+- Keep deployment changes scoped to SoloID. The operator supplies the HTTPS reverse proxy; do not add a proxy service or relax the container's non-root/read-only-root safeguards without an approved Intent.

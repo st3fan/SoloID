@@ -41,4 +41,7 @@ You can keep all guidance at the repository root. If component guidance helps, p
 
 ## Project-specific human notes
 
-Add any local onboarding commands or project-specific review instructions here. This section is never overwritten by `$sdlc bootstrap`.
+- Start with [README.md](README.md) for local setup, CLI commands, Docker Compose, and existing reverse-proxy integration. Use disposable credentials for development; never use the fixture generator for a real deployment.
+- [TECHNOLOGY.md](TECHNOLOGY.md) records the current Go/static-binary stack, deployment constraints, and verification commands. Bootstrap documents these choices; it does not change application behavior.
+- Review authentication and deployment changes for preserved user IDs, signed-session/token compatibility, private credential handling, and the one-replica limit. Read the linked Intent for the specific acceptance criteria and test evidence.
+- A Bootstrap PR changes project guidance only. Feature changes belong in separate Intent-linked PRs; merging either kind of PR does not authorize a release or deployment.
