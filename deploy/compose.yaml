@@ -9,8 +9,10 @@ services:
     restart: unless-stopped
     environment:
       SOLOID_CONFIG: /config/config.json
+      SOLOID_DATA_DIR: /data
     volumes:
       - ./config:/config:ro
+      - data:/data
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -22,3 +24,6 @@ services:
       retries: 3
     ports:
       - "${SOLOID_BIND:-127.0.0.1}:${SOLOID_PORT:-3000}:3000"
+
+volumes:
+  data:

@@ -42,10 +42,15 @@ func run(args []string, in *os.File, out, stderr io.Writer) error {
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	var path string
+	var path, dataDir string
 	var stdin bool
 	if command == "serve" || command == "check" {
 		flags.StringVar(&path, "config", os.Getenv("SOLOID_CONFIG"), "JSON configuration path")
+		dataDir = os.Getenv("SOLOID_DATA_DIR")
+		if dataDir == "" {
+			dataDir = "data"
+		}
+		flags.StringVar(&dataDir, "data-dir", dataDir, "persistent key directory (default: ./data)")
 	}
 	if command == "hash" {
 		flags.BoolVar(&stdin, "stdin", false, "read password from standard input")
@@ -59,7 +64,7 @@ func run(args []string, in *os.File, out, stderr io.Writer) error {
 	encode := func(v any) error { e := json.NewEncoder(out); e.SetIndent("", "  "); return e.Encode(v) }
 	switch command {
 	case "serve":
-		return serve(path, out)
+		return serve(path, dataDir, out)
 	case "init":
 		c, err := soloid.NewSkeleton()
 		if err != nil {
@@ -116,7 +121,7 @@ func run(args []string, in *os.File, out, stderr io.Writer) error {
 		if path == "" {
 			return errors.New("pass --config PATH or set SOLOID_CONFIG")
 		}
-		if _, err := soloid.LoadConfig(path); err != nil {
+		if _, err := soloid.LoadConfig(path, dataDir, soloid.CheckOnly); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "Configuration valid")
@@ -153,18 +158,18 @@ func listenPort() (string, error) {
 	}
 	return strconv.Itoa(n), nil
 }
-func serve(path string, out io.Writer) error {
+func serve(path, dataDir string, out io.Writer) error {
 	if path == "" {
 		return errors.New("SOLOID_CONFIG is required")
 	}
 	if err := buildinfo.Validate(buildinfo.Version, buildinfo.Revision()); err != nil {
 		return err
 	}
-	r, err := soloid.LoadConfig(path)
+	port, err := listenPort()
 	if err != nil {
 		return err
 	}
-	port, err := listenPort()
+	r, err := soloid.LoadConfig(path, dataDir, soloid.InitializeKeys)
 	if err != nil {
 		return err
 	}
@@ -192,7 +197,7 @@ func serve(path string, out io.Writer) error {
 			return err
 		case sig := <-signals:
 			if sig == syscall.SIGHUP {
-				next, err := soloid.LoadConfig(path)
+				next, err := soloid.LoadConfig(path, dataDir, soloid.RequireKeys)
 				if err != nil {
 					logger.Error("config_reload_failed", "message", "Keeping previous configuration. Run soloid check for details.")
 				} else {

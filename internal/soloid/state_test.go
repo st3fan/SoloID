@@ -1,0 +1,298 @@
+package soloid
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	jose "github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
+)
+
+func writeSettings(t *testing.T, path string, c Config) {
+	t.Helper()
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func keyless(c Config) Config {
+	c.Secret, c.SigningKey, c.PreviousKeys = "", nil, nil
+	return c
+}
+
+func TestPersistentIdentity(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "generate"
+		if legacy {
+			name = "import"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, dataDir := filepath.Join(dir, "config.json"), filepath.Join(dir, "data")
+			c := configCopy(t, fixture(t))
+			var before *Runtime
+			if legacy {
+				old, err := newKeyState()
+				if err != nil {
+					t.Fatal(err)
+				}
+				key, err := parseKey(old.SigningKey, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pub, _ := json.Marshal(key.Public())
+				c.PreviousKeys = []json.RawMessage{pub}
+				before = prepared(t, c)
+			} else {
+				c = keyless(c)
+			}
+			writeSettings(t, path, c)
+			if err := os.Chmod(path, 0400); err != nil {
+				t.Fatal(err)
+			}
+			original, _ := os.ReadFile(path)
+			if r, err := LoadConfig(path, dataDir, CheckOnly); err != nil || r != nil {
+				t.Fatalf("check before initialization: %v", err)
+			}
+			if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+				t.Fatal("check wrote state")
+			}
+			// In migration mode these credentials exist before any state file does.
+			var b *browser
+			var tokens map[string]any
+			var jwks []byte
+			if legacy {
+				b = newBrowser(t, NewProvider(before, nil))
+				tokens = b.tokens("public", nil)
+				jwks = b.request("GET", "/jwks.json", nil).Body.Bytes()
+			}
+			r, err := LoadConfig(path, dataDir, InitializeKeys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+				t.Fatal("initialization modified read-only config")
+			}
+			if !legacy {
+				b = newBrowser(t, NewProvider(r, nil))
+				tokens = b.tokens("public", nil)
+				jwks = b.request("GET", "/jwks.json", nil).Body.Bytes()
+			}
+			statePath := filepath.Join(dataDir, "keys.json")
+			persisted, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for path, mode := range map[string]os.FileMode{dataDir: 0700, statePath: 0600} {
+				info, err := os.Stat(path)
+				if err != nil || info.Mode().Perm() != mode {
+					t.Fatalf("incorrect permissions on %s: %v", path, err)
+				}
+			}
+			// Remove the legacy input after import. Restarts must use only state.
+			if err := os.Chmod(path, 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeSettings(t, path, keyless(c))
+			if err := os.Chmod(dataDir, 0500); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Chmod(dataDir, 0700)
+			if err := os.Chmod(statePath, 0400); err != nil {
+				t.Fatal(err)
+			}
+			for _, mode := range []ConfigMode{InitializeKeys, RequireKeys, CheckOnly} {
+				next, err := LoadConfig(path, dataDir, mode)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b.p = NewProvider(next, nil)
+				if got := b.request("GET", "/jwks.json", nil).Body.Bytes(); !bytes.Equal(got, jwks) {
+					t.Fatal("public keys changed across migration/restart")
+				}
+				status(t, b.request("GET", "/userinfo", nil, "Authorization", "Bearer "+tokens["access_token"].(string)), 200)
+				a := authParams("public")
+				a.Set("prompt", "none")
+				if location(t, b.start(a)).Get("code") == "" {
+					t.Fatal("signed session did not survive migration/restart")
+				}
+				token, err := jwt.ParseSigned(tokens["id_token"].(string), []jose.SignatureAlgorithm{jose.RS256})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var claims jwt.Claims
+				if err := token.Claims(next.JWKS.Keys[0].Key, &claims); err != nil || claims.Subject != "user-one" {
+					t.Fatalf("old ID token no longer verifies: %v", err)
+				}
+			}
+			got, _ := os.ReadFile(statePath)
+			if !bytes.Equal(got, persisted) {
+				t.Fatal("state was rewritten")
+			}
+			writeSettings(t, path, c)
+			if _, err := LoadConfig(path, dataDir, RequireKeys); err != nil {
+				t.Fatal("matching legacy config rejected", err)
+			}
+		})
+	}
+}
+
+func TestKeyStateFailsClosed(t *testing.T) {
+	base := configCopy(t, fixture(t))
+	other, err := newKeyState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"corrupt", "unreadable", "symlink", "dangling symlink", "directory", "permissions", "directory permissions", "directory symlink", "directory symlink trailing slash", "version", "invalid keys", "unknown field", "trailing JSON", "oversized", "cookie conflict", "signing conflict", "retained conflict"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, dataDir := filepath.Join(dir, "config.json"), filepath.Join(dir, "data")
+			writeSettings(t, path, base)
+			if _, err := LoadConfig(path, dataDir, InitializeKeys); err != nil {
+				t.Fatal(err)
+			}
+			statePath := filepath.Join(dataDir, "keys.json")
+			original, _ := os.ReadFile(statePath)
+			switch name {
+			case "corrupt":
+				os.WriteFile(statePath, []byte("{"), 0600)
+			case "unreadable":
+				if os.Geteuid() == 0 {
+					t.Skip("root bypasses file read permissions")
+				}
+				os.Chmod(statePath, 0000)
+			case "symlink", "dangling symlink":
+				os.Rename(statePath, filepath.Join(dir, "saved.json"))
+				target := filepath.Join(dir, "saved.json")
+				if name == "dangling symlink" {
+					target += ".absent"
+				}
+				os.Symlink(target, statePath)
+			case "directory":
+				os.Remove(statePath)
+				os.Mkdir(statePath, 0700)
+			case "permissions":
+				os.Chmod(statePath, 0644)
+			case "directory permissions":
+				os.Chmod(dataDir, 0755)
+			case "directory symlink", "directory symlink trailing slash":
+				os.Rename(dataDir, dataDir+"-real")
+				os.Symlink(dataDir+"-real", dataDir)
+				if name == "directory symlink trailing slash" {
+					dataDir += string(os.PathSeparator)
+				}
+			case "version":
+				os.WriteFile(statePath, bytes.Replace(original, []byte(`"version": 1`), []byte(`"version": 2`), 1), 0600)
+			case "invalid keys":
+				os.WriteFile(statePath, []byte(`{"version":1}`), 0600)
+			case "unknown field":
+				os.WriteFile(statePath, append([]byte(`{"unexpected":true,`), original[1:]...), 0600)
+			case "trailing JSON":
+				os.WriteFile(statePath, append(original, []byte(` {}`)...), 0600)
+			case "oversized":
+				os.WriteFile(statePath, []byte(strings.Repeat(" ", 1<<20+1)), 0600)
+			case "cookie conflict", "signing conflict", "retained conflict":
+				c := base
+				switch name {
+				case "cookie conflict":
+					c.Secret = randomToken()
+				case "signing conflict":
+					c.SigningKey = other.SigningKey
+				case "retained conflict":
+					key, err := parseKey(other.SigningKey, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					pub, _ := json.Marshal(key.Public())
+					c.PreviousKeys = []json.RawMessage{pub}
+				}
+				writeSettings(t, path, c)
+			}
+			before, _ := os.ReadFile(statePath)
+			for _, mode := range []ConfigMode{InitializeKeys, RequireKeys, CheckOnly} {
+				if _, err := LoadConfig(path, dataDir, mode); err == nil {
+					t.Fatalf("mode %d accepted unsafe state", mode)
+				}
+			}
+			after, _ := os.ReadFile(statePath)
+			if !bytes.Equal(before, after) {
+				t.Fatal("unsafe state was replaced")
+			}
+		})
+	}
+}
+
+func TestMissingStateAndInvalidConfigNeverWrite(t *testing.T) {
+	base := keyless(configCopy(t, fixture(t)))
+	for _, existingDir := range []bool{false, true} {
+		dir := t.TempDir()
+		path, dataDir := filepath.Join(dir, "config.json"), filepath.Join(dir, "data")
+		if existingDir {
+			if err := os.Mkdir(dataDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeSettings(t, path, base)
+		if _, err := LoadConfig(path, dataDir, RequireKeys); err == nil {
+			t.Fatal("reload accepted missing state")
+		}
+		if _, err := LoadConfig(path, dataDir, CheckOnly); err != nil {
+			t.Fatal(err)
+		}
+		invalid := base
+		invalid.Issuer = "http://unsafe.example"
+		writeSettings(t, path, invalid)
+		if _, err := LoadConfig(path, dataDir, InitializeKeys); err == nil {
+			t.Fatal("invalid settings accepted")
+		}
+		invalid = base
+		invalid.Secret = "incomplete legacy keys"
+		writeSettings(t, path, invalid)
+		if _, err := LoadConfig(path, dataDir, InitializeKeys); err == nil {
+			t.Fatal("incomplete legacy keys accepted")
+		}
+		entries, err := os.ReadDir(dataDir)
+		if existingDir && (err != nil || len(entries) != 0) || !existingDir && !os.IsNotExist(err) {
+			t.Fatal("validation wrote to data directory")
+		}
+	}
+}
+
+func TestCompetingKeyInitializers(t *testing.T) {
+	dir := t.TempDir()
+	path, dataDir := filepath.Join(dir, "config.json"), filepath.Join(dir, "data")
+	writeSettings(t, path, keyless(configCopy(t, fixture(t))))
+	var wg sync.WaitGroup
+	runtimes := make([]*Runtime, 4)
+	errors := make([]error, len(runtimes))
+	start := make(chan struct{})
+	for i := range runtimes {
+		wg.Go(func() {
+			<-start
+			runtimes[i], errors[i] = LoadConfig(path, dataDir, InitializeKeys)
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i, r := range runtimes {
+		if errors[i] != nil {
+			t.Fatal(errors[i])
+		}
+		if r.Config.Secret != runtimes[0].Config.Secret || r.key.KeyID != runtimes[0].key.KeyID {
+			t.Fatal("competing initializers returned different identities")
+		}
+	}
+	entries, err := os.ReadDir(dataDir)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected only keys.json and lock: %v %v", entries, err)
+	}
+}
