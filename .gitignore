@@ -2,5 +2,7 @@ bin/
 coverage.out
 .amp/
 deploy/config/
+data/
+keys.json
 .env
 *.log

@@ -17,6 +17,5 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - run: go run ./scripts/build
+      # The smoke script prints logs before cleaning up its unique project.
       - run: bash scripts/compose-smoke.sh
-      - if: failure()
-        run: docker compose -p soloid-smoke -f deploy/compose.yaml logs --no-color

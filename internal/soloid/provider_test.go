@@ -38,6 +38,11 @@ func fixture(t *testing.T) *Runtime {
 		if err != nil {
 			t.Fatal(err)
 		}
+		keys, err := newKeyState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Secret, c.SigningKey = keys.Secret, keys.SigningKey
 		c.Issuer = "http://localhost:3000"
 		c.Users = []User{{ID: "user-one", Email: "one@example.com", Name: "One User", PasswordHash: HashPassword(password)}, {ID: "user-two", Email: "two@example.com", Name: "Two User", PasswordHash: HashPassword("another strong password")}}
 		c.Clients = []Client{
@@ -532,7 +537,7 @@ func TestRotationAndExpiredLogoutHints(t *testing.T) {
 	b := newBrowser(t, p)
 	tokens := b.tokens("web", nil)
 	c := configCopy(t, r)
-	fresh, err := NewSkeleton()
+	fresh, err := newKeyState()
 	if err != nil {
 		t.Fatal(err)
 	}

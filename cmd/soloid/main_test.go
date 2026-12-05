@@ -38,12 +38,18 @@ func TestBinaryIntegration(t *testing.T) {
 	}
 	invoke := func(input string, args ...string) ([]byte, error) {
 		cmd := exec.Command(binary, args...)
+		cmd.Env = append(os.Environ(), "SOLOID_DATA_DIR="+filepath.Join(dir, "data"))
 		cmd.Stdin = strings.NewReader(input)
 		return cmd.CombinedOutput()
 	}
 	initial, err := invoke("", "init")
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, field := range []string{`"signing_key"`, `"secret"`, `"previous_public_keys"`} {
+		if bytes.Contains(initial, []byte(field)) {
+			t.Fatal("init exposed app-managed keys")
+		}
 	}
 	var config soloid.Config
 	if err = json.Unmarshal(initial, &config); err != nil {
@@ -87,19 +93,30 @@ func TestBinaryIntegration(t *testing.T) {
 	if output, err := invoke("", "check", "--config", path); err != nil || !bytes.Contains(output, []byte("Configuration valid")) {
 		t.Fatalf("check: %v %s", err, output)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "data")); !os.IsNotExist(err) {
+		t.Fatal("check created state")
+	}
 	logs, err := os.Create(filepath.Join(dir, "server.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer logs.Close()
-	server := exec.Command(binary)
-	server.Env = append(os.Environ(), "SOLOID_CONFIG="+path, fmt.Sprintf("PORT=%d", port), "SOLOID_VERSION=v99.0.0", "SOLOID_COMMIT="+strings.Repeat("0", 40))
-	server.Stdout = logs
-	server.Stderr = logs
-	if err = server.Start(); err != nil {
-		t.Fatal(err)
+	var server *exec.Cmd
+	startServer := func() {
+		t.Helper()
+		server = exec.Command(binary)
+		server.Env = append(os.Environ(), "SOLOID_CONFIG="+path, "SOLOID_DATA_DIR="+filepath.Join(dir, "data"), fmt.Sprintf("PORT=%d", port), "SOLOID_VERSION=v99.0.0", "SOLOID_COMMIT="+strings.Repeat("0", 40))
+		server.Stdout = logs
+		server.Stderr = logs
+		if err := server.Start(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	t.Cleanup(func() {
+	stopServer := func() {
+		t.Helper()
+		if server == nil {
+			return
+		}
 		_ = server.Process.Signal(syscall.SIGTERM)
 		done := make(chan error, 1)
 		go func() { done <- server.Wait() }()
@@ -113,7 +130,10 @@ func TestBinaryIntegration(t *testing.T) {
 			<-done
 			t.Error("shutdown timed out")
 		}
-	})
+		server = nil
+	}
+	t.Cleanup(stopServer)
+	startServer()
 	client := &http.Client{Timeout: 5 * time.Second}
 	waitFor := func(check func() bool) {
 		t.Helper()
@@ -126,14 +146,15 @@ func TestBinaryIntegration(t *testing.T) {
 		}
 		t.Fatal("server did not reach expected state")
 	}
-	waitFor(func() bool {
+	healthy := func() bool {
 		resp, err := client.Get(issuer + "/healthz")
 		if err != nil {
 			return false
 		}
 		resp.Body.Close()
 		return resp.StatusCode == 200
-	})
+	}
+	waitFor(healthy)
 	ctx := context.Background()
 	provider, err := oidc.NewProvider(ctx, issuer)
 	if err != nil {
@@ -228,6 +249,72 @@ func TestBinaryIntegration(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "text/css") {
 		t.Fatal("embedded styles unavailable")
 	}
+	// A real process restart preserves cookies, tokens, public keys and key bytes.
+	getJWKS := func() []byte {
+		t.Helper()
+		resp, err := client.Get(issuer + "/jwks.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("JWKS: %v %d", err, resp.StatusCode)
+		}
+		return data
+	}
+	jwks := getJWKS()
+	statePath := filepath.Join(dir, "data", "keys.json")
+	keyBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopServer()
+	startServer()
+	waitFor(healthy)
+	if !bytes.Equal(jwks, getJWKS()) {
+		t.Fatal("restart changed JWKS")
+	}
+	freshProvider, err := oidc.NewProvider(ctx, issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := freshProvider.Verifier(&oidc.Config{ClientID: "web"}).Verify(ctx, tokens.Extra("id_token").(string)); err != nil {
+		t.Fatal("restart invalidated ID token", err)
+	}
+	if _, err := freshProvider.UserInfo(ctx, oauth2.StaticTokenSource(tokens)); err != nil {
+		t.Fatal("restart invalidated access token", err)
+	}
+	resp, err = browser.Get(authURL + "&prompt=none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	callback, err = url.Parse(resp.Header.Get("Location"))
+	if err != nil || callback.Query().Get("code") == "" {
+		t.Fatal("restart invalidated browser session")
+	}
+	if after, err := os.ReadFile(statePath); err != nil || !bytes.Equal(keyBytes, after) {
+		t.Fatal("restart rewrote keys")
+	}
+	// Missing state on HUP must not regenerate it or replace the live runtime.
+	if err := os.Rename(statePath, statePath+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	_ = server.Process.Signal(syscall.SIGHUP)
+	waitFor(func() bool {
+		data, _ := os.ReadFile(logs.Name())
+		return bytes.Count(data, []byte("config_reload_failed")) == 1
+	})
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatal("reload regenerated missing keys")
+	}
+	if _, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(tokens)); err != nil {
+		t.Fatal("missing-state reload replaced live runtime", err)
+	}
+	if err := os.Rename(statePath+".saved", statePath); err != nil {
+		t.Fatal(err)
+	}
 	// Invalid reload keeps the last complete configuration; valid reload swaps it.
 	if err = os.WriteFile(path, []byte("{ broken JSON"), 0600); err != nil {
 		t.Fatal(err)
@@ -235,7 +322,7 @@ func TestBinaryIntegration(t *testing.T) {
 	_ = server.Process.Signal(syscall.SIGHUP)
 	waitFor(func() bool {
 		data, _ := os.ReadFile(logs.Name())
-		return bytes.Contains(data, []byte("config_reload_failed"))
+		return bytes.Count(data, []byte("config_reload_failed")) == 2
 	})
 	if _, err = provider.UserInfo(ctx, oauth2.StaticTokenSource(tokens)); err != nil {
 		t.Fatal("invalid reload replaced good config", err)
@@ -272,5 +359,5 @@ func TestBinaryIntegration(t *testing.T) {
 	if _, err := invoke("", "hash", "do-not-accept-password-arguments"); err == nil {
 		t.Fatal("CLI accepted plaintext argument")
 	}
-	t.Log("Real binary: CLI, discovery, PKCE, signed ID token/JWKS, userinfo, embedded UI, SIGHUP, Unicode boundaries passed")
+	t.Log("Real binary: CLI, discovery, PKCE, signed ID token/JWKS, userinfo, restart durability, read-only SIGHUP, Unicode boundaries passed")
 }

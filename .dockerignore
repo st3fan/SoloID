@@ -3,5 +3,7 @@
 bin
 coverage.out
 deploy/config
+data
+**/keys.json
 .env
 *.log

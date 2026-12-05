@@ -1,8 +1,5 @@
 {
   "issuer": "https://id.example.com",
-  "secret": "GENERATE_WITH_INIT",
-  "signing_key": { "GENERATE_WITH_INIT": true },
-  "previous_public_keys": [],
   "session_ttl": "12h",
   "users": [
     {

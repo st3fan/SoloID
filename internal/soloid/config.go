@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/hkdf"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
@@ -44,9 +43,9 @@ type Client struct {
 
 type Config struct {
 	Issuer       string            `json:"issuer"`
-	Secret       string            `json:"secret"`
-	SigningKey   json.RawMessage   `json:"signing_key"`
-	PreviousKeys []json.RawMessage `json:"previous_public_keys"`
+	Secret       string            `json:"secret,omitempty"`
+	SigningKey   json.RawMessage   `json:"signing_key,omitempty"`
+	PreviousKeys []json.RawMessage `json:"previous_public_keys,omitempty"`
 	SessionTTL   string            `json:"session_ttl"`
 	Users        []User            `json:"users"`
 	Clients      []Client          `json:"clients"`
@@ -88,28 +87,51 @@ func urlOrigin(u *url.URL) string {
 	return u.Scheme + "://" + strings.TrimSuffix(host, ":")
 }
 
-func LoadConfig(path string) (*Runtime, error) {
+func readSettings(path string) (*Runtime, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, errors.New("cannot read configuration")
 	}
-	return ParseConfig(data)
+	c, err := decodeConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	return prepareSettings(c)
 }
 
-func ParseConfig(data []byte) (*Runtime, error) {
+func decodeConfig(data []byte) (Config, error) {
 	var c Config
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&c); err != nil {
-		return nil, errors.New("invalid configuration JSON or unknown field")
+		return c, errors.New("invalid configuration JSON or unknown field")
 	}
 	if d.Decode(new(any)) != io.EOF {
-		return nil, errors.New("unexpected data after configuration")
+		return c, errors.New("unexpected data after configuration")
+	}
+	return c, nil
+}
+
+func ParseConfig(data []byte) (*Runtime, error) {
+	c, err := decodeConfig(data)
+	if err != nil {
+		return nil, err
 	}
 	return PrepareConfig(c)
 }
 
 func PrepareConfig(c Config) (*Runtime, error) {
+	r, err := prepareSettings(c)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.prepareKeys(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func prepareSettings(c Config) (*Runtime, error) {
 	// Own every slice and pointer: callers cannot mutate a live runtime during reload.
 	data, err := json.Marshal(c)
 	if err != nil {
@@ -121,10 +143,6 @@ func PrepareConfig(c Config) (*Runtime, error) {
 	u, err := url.Parse(c.Issuer)
 	if err != nil || !validURL(c.Issuer) || c.Issuer != urlOrigin(u) || u.RawQuery != "" || u.ForceQuery {
 		return nil, errors.New("issuer must be an HTTPS origin without a path, query, or trailing slash (HTTP localhost is allowed)")
-	}
-	secret, err := base64.RawURLEncoding.Strict().DecodeString(c.Secret)
-	if err != nil || len(secret) != 32 || base64.RawURLEncoding.EncodeToString(secret) != c.Secret {
-		return nil, errors.New("secret must encode 32 random bytes as canonical base64url")
 	}
 	if c.SessionTTL == "" {
 		c.SessionTTL = "12h"
@@ -179,33 +197,39 @@ func PrepareConfig(c Config) (*Runtime, error) {
 		}
 		r.clients[client.ID] = client
 	}
+	r.dummyHash = HashPassword(randomToken())
+	return r, nil
+}
+
+func (r *Runtime) prepareKeys() error {
+	c := r.Config
+	secret, err := base64.RawURLEncoding.Strict().DecodeString(c.Secret)
+	if err != nil || len(secret) != 32 || base64.RawURLEncoding.EncodeToString(secret) != c.Secret {
+		return errors.New("secret must encode 32 random bytes as canonical base64url")
+	}
 	if len(c.PreviousKeys) > 5 {
-		return nil, errors.New("at most five previous public keys")
+		return errors.New("at most five previous public keys")
 	}
 	key, err := parseKey(c.SigningKey, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	r.key = key
-	r.JWKS.Keys = append(r.JWKS.Keys, key.Public())
+	r.JWKS.Keys = []jose.JSONWebKey{key.Public()}
 	for _, raw := range c.PreviousKeys {
 		key, err := parseKey(raw, false)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, existing := range r.JWKS.Keys {
 			if key.KeyID == existing.KeyID {
-				return nil, errors.New("duplicate signing key")
+				return errors.New("duplicate signing key")
 			}
 		}
 		r.JWKS.Keys = append(r.JWKS.Keys, key)
 	}
 	r.cookieKey, err = hkdf.Key(sha256.New, secret, nil, "soloid:cookie:v1", 32)
-	if err != nil {
-		return nil, err
-	}
-	r.dummyHash = HashPassword(randomToken())
-	return r, nil
+	return err
 }
 
 func parseKey(raw json.RawMessage, private bool) (jose.JSONWebKey, error) {
@@ -257,15 +281,7 @@ func parseKey(raw json.RawMessage, private bool) (jose.JSONWebKey, error) {
 }
 
 func NewSkeleton() (Config, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return Config{}, err
-	}
-	raw, err := json.Marshal(jose.JSONWebKey{Key: key})
-	if err != nil {
-		return Config{}, err
-	}
-	return Config{Issuer: "https://id.example.com", Secret: randomToken(), SigningKey: raw, PreviousKeys: []json.RawMessage{}, SessionTTL: "12h",
+	return Config{Issuer: "https://id.example.com", SessionTTL: "12h",
 		Users:   []User{{ID: randomToken(), Email: "you@example.com", Name: "Your name", PasswordHash: "REPLACE_WITH_HASH"}},
 		Clients: []Client{{ID: "grafana", Name: "Grafana", SecretHash: "REPLACE_WITH_HASH_FROM_GEN_SECRET", RedirectURIs: []string{"https://grafana.example.com/login/generic_oauth"}}}}, nil
 }

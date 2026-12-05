@@ -2,12 +2,14 @@
 
 A tiny self-hosted OpenID Connect provider, deployed as one Docker Compose service
 behind an existing HTTPS reverse proxy. One JSON file configures multiple users
-and apps, including Argon2id password hashes. No database or runtime disk writes.
+and apps, including Argon2id password hashes. No database. Keys initialize
+automatically into a separate persistent file on first startup.
 
 ## Scope
 
 - Email/password sign-in and shared browser sessions across configured apps.
-- The operator manages users, passwords, clients, and keys in the JSON file.
+- The operator manages users, passwords, and clients in read-only JSON config.
+  SoloID generates and persists its signing key and cookie secret automatically.
 - No signup, password reset, second factor, web admin UI, or consent screen.
 - No refresh tokens in v1. No implicit/hybrid flow, dynamic registration,
   introspection, token revocation endpoint, request objects, or PAR.
@@ -36,7 +38,7 @@ Tailwind compiler, or frontend dependency remains in the build or runtime.
 Keep existing JSON config, user IDs, keys, hashes, protocol endpoints, and visual
 design. The same binary serves HTTP and runs CLI commands.
 
-## State: no persistent state, not zero state
+## State: persistent keys, transient authorization state
 
 **Correction to the original plan:** PKCE does not make a replayable authorization
 code safe. OAuth requires authorization codes to be single-use. Store opaque codes
@@ -44,8 +46,9 @@ in memory rather than using stateless encrypted codes.
 
 | State | Location | Lifetime / consequence |
 | --- | --- | --- |
-| Users, clients, hashes, keys | Read-only JSON config | Operator-managed; the only durable state |
-| Browser session | Signed HttpOnly cookie | Default 12 hours; survives restart with unchanged config |
+| Issuer, users, clients, hashes | Read-only `/config/config.json` | Operator-managed durable settings |
+| RSA signing key, cookie secret, retained public keys | Owner-only `/data/keys.json` in a named volume | App-managed; initialized once and reused across restarts |
+| Browser session | Signed HttpOnly cookie | Default 12 hours; survives restart with unchanged keys and credentials |
 | Pending authorization / CSRF | Signed cookie | 10 minutes; a new transaction replaces the old one in that browser |
 | Logout confirmation / CSRF | Signed cookie | 10 minutes |
 | Authorization codes | In-process map, indexed by code digest | Random 256-bit values; 60 seconds, atomic single use, maximum 10,000 |
@@ -66,7 +69,7 @@ under a read lock; a reload during a request discards its stale response with 50
 This also prevents a signing race from issuing credentials removed by a reload.
 
 Cookies are signed, not encrypted: they contain no passwords or private keys.
-Use an HKDF-derived cookie key from the config's 32-byte random `secret`, with
+Use an HKDF-derived cookie key from the persisted 32-byte random `secret`, with
 distinct token types/audiences for session, pending-login, and logout cookies.
 Tokens use a separate RSA signing key. Subjects are explicit, stable user IDs,
 not emails or values derived from a rotating secret.
@@ -147,16 +150,11 @@ another password attempt and is not blocked by a password lockout.
 ## Configuration and CLI
 
 The schema and example live in `internal/soloid/config.go` and `deploy/config.example.json`.
-The example intentionally has invalid placeholders; `init` creates real keys.
+The example intentionally has invalid hash placeholders; `init` prints a keyless
+skeleton. Hashing passwords and provisioning confidential-client secrets remain
+operator tasks, not part of automatic key initialization.
 
 - `issuer`: HTTPS origin, no path/query/trailing slash; HTTP localhost for dev.
-- `secret`: canonical base64url encoding of 32 random bytes.
-- `signing_key`: RSA private JWK, at least 2048 bits. Derive `kid` as its public
-  RFC 7638 thumbprint. JWKS never exports private components.
-- `previous_public_keys`: old public RSA keys retained during rotation for at least
-  the access-token lifetime and as long as apps may submit old ID-token logout
-  hints, even after ID-token expiry. After key removal, apps must omit those hints
-  and use `client_id` with their registered post-logout redirect instead.
 - `session_ttl`: defaults to `12h`, up to 30 days.
 - `users`: nonempty list of unique stable `id`, unique normalized `email`, optional
   `name`, `password_hash`, and `email_verified` (defaults false). The operator must
@@ -170,21 +168,63 @@ Reject unknown fields, invalid keys/hashes, duplicates, dangling user references
 wildcards/fragments/credentials in redirect URLs, and inconsistent client auth.
 Only HTTPS and HTTP localhost callbacks are supported, not custom native schemes.
 
+### Automatic persistent key initialization
+
+`internal/soloid/state.go` owns loading and initializing `/data/keys.json`:
+
+- Validate all config settings and any complete legacy key material before writes.
+- State schema: `version: 1`, `secret` (canonical base64url of 32 random bytes),
+  `signing_key` (complete RSA private JWK, generated at 2048 bits), and
+  `previous_public_keys` (at most five distinct public RSA JWKs). Derive each `kid`
+  from its RFC 7638 SHA-256 thumbprint; JWKS never exports private components.
+- If state is missing on startup, create a private 0700 directory if needed,
+  acquire an OS-released exclusive file lock, and recheck for existing state.
+  Generate keys only when still absent. With legacy config keys, import them
+  unchanged instead to preserve sessions, tokens, and retained JWKS keys.
+- Write a 0600 temporary file in the same directory, fsync it, publish with an
+  atomic hard link that cannot overwrite any existing file, and fsync the directory.
+  Competing initializers must converge on the same persisted identity.
+- Reject corrupt, unreadable, symlink, non-regular, oversized, insecurely
+  permissioned, unsupported-version, or invalid key state; never regenerate it.
+  Legacy key fields, if retained in config, must match persisted keys. Remove them
+  after successful migration and backup; config remains read-only throughout.
+- Reload requires existing valid state and never writes. `check` validates config
+  and existing state without creating directories, locks, or keys; missing state
+  is allowed for pre-start validation, not as proof of filesystem writability.
+- Initialization is not automatic rotation. For manual rotation, stop the service,
+  back up state, remove legacy config fields, and atomically replace state with
+  correct ownership/modes. Retain old public keys for at least the access-token
+  lifetime and as long as apps may send old ID-token logout hints, even after
+  expiry. Once removed, clients must omit those hints and use `client_id` plus a
+  registered post-logout redirect instead. Preserve `secret` unless intentionally
+  revoking all SoloID sessions and `/userinfo` access.
+- Back up config and keys encrypted/off-host, and test restoration. Lost keys mean
+  lost signing identity: empty-state startup creates different keys, invalidating
+  sessions/access tokens and removing old ID-token/logout-hint verification from
+  new JWKS. Cached old public keys and app-owned sessions have their own lifetimes.
+  Never treat deleting keys or `docker compose down -v` as a repair procedure.
+- A stable Compose project name selects the same volume. Use a local filesystem
+  with flock, hard links, and fsync; shared/network storage is unsupported. The lock
+  protects initialization only: memory-only codes/counters still require one replica.
+
 CLI commands in the single `soloid` binary:
 
 - `serve` (default): start HTTP and handle SIGHUP plus graceful SIGTERM/SIGINT.
-- `init`: print a skeleton with fresh cookie secret, RSA key, and random user ID.
+- `init`: print a keyless config skeleton with a random stable user ID; no disk writes.
 - `hash`: prompt twice without echo; `--stdin` supports scripted input. Never
   accept a password as a command-line argument.
 - `gen-secret`: print a random client secret and its Argon2id hash. Give the raw
   secret to the client, store only the hash in SoloID.
-- `check --config PATH`: validate config without starting a server.
+- `check --config PATH`: validate config and any existing state without writes or a server.
 - `healthcheck`: check the local listener, used by Compose without a shell/curl.
 - `version`: print embedded release/commit metadata, also used by integration tests.
 
-`SOLOID_CONFIG` selects the file. SIGHUP reloads it; invalid reloads retain the
-previous runtime. Configuration and backups contain private keys and must not be
-committed, logged, or world-readable.
+`SOLOID_CONFIG`/`--config` selects the config file. `SOLOID_DATA_DIR`/`--data-dir`
+selects the state directory (native default `./data`, image default `/data`); flags
+override environment variables. SIGHUP reloads config and keys; invalid reloads
+retain the previous runtime. Config hashes, state, and backups are sensitive and
+must not be committed, logged, or world-readable. File locking uses `x/sys/unix`;
+the supported runtime platforms are Linux and macOS.
 
 ## Protocol and browser flow
 
@@ -249,7 +289,10 @@ on the host and one on a shared external Docker network.
 
 - Multi-stage image: compile one static Go binary with embedded templates/CSS,
   run as distroless static non-root UID/GID 65532 with read-only root filesystem.
-- Drop capabilities, set no-new-privileges; no writable volumes/tmpfs needed.
+- Drop capabilities, set no-new-privileges. Only `/data` is writable via a named
+  volume. Seed its directory in the image as UID/GID 65532, mode 0700, so Docker's
+  volume copy-up works without a root init service. Keep the root filesystem read-only.
+  Bind-mounted data directories must be provisioned with these permissions manually.
 - Mount `./config:/config:ro` as a directory so atomic file replacement works.
   Directory mode 0750 and file mode 0640 with a readable group are suitable on a
   conventional Linux host. Directories require execute permission.
@@ -279,7 +322,13 @@ and operational README. Do not merge or publish a release as part of the PR.
   expiry boundaries, reset, and concurrent failures.
 - Use a real binary and `coreos/go-oidc/v3` + `x/oauth2` to exercise discovery, login, code exchange,
   ID-token signature verification through JWKS, and userinfo. Exercise CLI and HUP.
-- Build and boot Compose, validate health/discovery/public JWKS/CSS and container CLI.
+- Cover generation, reuse, migration preserving cookies/tokens/JWKS, invalid config
+  without writes, non-writing checks/reloads, unsafe/conflicting state rejection,
+  and competing initializers. Exercise durability across real-process restart.
+- Build and boot Compose, validate health/discovery/public JWKS/CSS, container CLI,
+  owner-only state owned by UID/GID 65532, read-only root, and key/JWKS durability
+  across container recreation. Cleanup removes only the smoke test's uniquely
+  named disposable volume, never operator state.
 - Inspect rendered login, failure, lockout, narrow layout, and logout states in a
   browser, including keyboard/pointer interaction. No browser JavaScript is required.
 - Keep the timing diagnostic separate from deterministic CI assertions. Do not
