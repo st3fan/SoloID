@@ -136,9 +136,11 @@ no consent UI. Rate limits are deliberately not configurable.
 ### Persistent keys and upgrades
 
 Operator-managed `/config/config.json` contains the issuer, users/password hashes,
-and apps/client-secret hashes. App-managed `/data/keys.json` contains `version: 1`,
-the 32-byte base64url cookie `secret`, an RSA-2048 private `signing_key`, and
-`previous_public_keys` (up to five retained public RSA JWKs). Keep the entire data
+and apps/client-secret hashes. App-managed `/data/keys.json` contains `version: 2`,
+the 32-byte base64url cookie `secret`, an RSA-2048 private `signing_key`,
+`previous_public_keys` (up to five retained public RSA JWKs), a post-quantum
+ML-DSA-44 private `ml_dsa_signing_key` (RFC 9964 AKP JWK), and
+`previous_ml_dsa_public_keys` (up to five retained public ML-DSA-44 JWKs). Keep the entire data
 directory private (0700), with `keys.json` readable/writable only by its owner
 (0600). It must be owned by the runtime user; symlink directories/files are rejected.
 For a bind mount instead of the named volume, provision these permissions yourself.
@@ -156,6 +158,16 @@ sessions, tokens, and JWKS. After verifying startup and backing up the new state
 remove those three legacy fields from the config. Until then they must match
 persisted keys; editing only the config keys is rejected rather than rotating them.
 Keep user IDs and password hashes unchanged to preserve the corresponding sessions.
+ML-DSA keys exist only in `keys.json`; config cannot contain them.
+
+Upgrading from a release that wrote `version: 1` state adds a new ML-DSA-44 key
+on the first startup and atomically replaces `keys.json` with `version: 2`,
+keeping the cookie secret and RSA keys, so sessions, ID tokens, and JWKS are
+unchanged. Access tokens issued before the upgrade stop working at `/userinfo`
+(they expire within 15 minutes anyway). `check` validates `version: 1` state
+without writing, and a SIGHUP reload refuses it until restart. **Back up
+`keys.json` before upgrading**: older releases cannot read `version: 2`, so a
+downgrade needs the backup.
 
 `check` validates settings and any existing state without creating a directory,
 lock, or keys. Before first startup it can succeed with no state; that does not
@@ -171,8 +183,9 @@ Discovery: `https://id.example.com/.well-known/openid-configuration`.
 - Client authentication: `client_secret_basic`, `client_secret_post`, or `none`
   for public clients.
 - ID tokens use RS256, last 5 minutes, and include `auth_time` and the requested
-  nonce. Access tokens last 15 minutes and are **only for SoloID's `/userinfo`**,
-  not general-purpose credentials for your APIs.
+  nonce. Access tokens last 15 minutes, are signed with post-quantum ML-DSA-44,
+  and are **only for SoloID's `/userinfo`**, not general-purpose credentials for
+  your APIs. Apps should treat them as opaque.
 - Refresh tokens are not issued. `offline_access` is ignored and not granted.
 
 Example Grafana settings (adjust URLs and supply its client secret securely):
@@ -237,6 +250,9 @@ docker compose up -d
   `client_id` with their registered `post_logout_redirect_uri`; logout still requires
   confirmation. Supplying `client_id` alongside an unverifiable hint does not bypass
   signature validation. Do not copy old private fields into `previous_public_keys`.
+  Rotate `ml_dsa_signing_key` the same way, retaining the previous public ML-DSA
+  JWK in `previous_ml_dsa_public_keys` for at least 15 minutes so outstanding
+  access tokens keep working at `/userinfo`.
   Changing `secret` in `keys.json` invalidates all SoloID sessions and `/userinfo` access, but does
   not change user IDs.
 - Protect access logs at your proxy: callback query strings contain authorization
@@ -246,7 +262,7 @@ docker compose up -d
 ### Backups and key loss
 
 Back up **both** config and the data volume, encrypted and off-host, and test
-restoration. The private RSA key and cookie secret allow impersonation; never
+restoration. The private RSA and ML-DSA keys and the cookie secret allow impersonation; never
 commit, log, or share `keys.json`. For a consistent copy, stop the service before
 copying the state, then restart it (run from `deploy/`):
 

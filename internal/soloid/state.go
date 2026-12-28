@@ -2,6 +2,7 @@ package soloid
 
 import (
 	"bytes"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -24,12 +25,18 @@ const (
 	CheckOnly                        // Validate without writes; absent state is allowed.
 )
 
+// Version 1 has only RSA keys. Version 2 adds the ML-DSA-44 key pair; startup
+// upgrades version 1 once, keeping every existing key.
 type keyState struct {
-	Version      int               `json:"version"`
-	Secret       string            `json:"secret"`
-	SigningKey   json.RawMessage   `json:"signing_key"`
-	PreviousKeys []json.RawMessage `json:"previous_public_keys"`
+	Version           int               `json:"version"`
+	Secret            string            `json:"secret"`
+	SigningKey        json.RawMessage   `json:"signing_key"`
+	PreviousKeys      []json.RawMessage `json:"previous_public_keys"`
+	MLDSASigningKey   json.RawMessage   `json:"ml_dsa_signing_key,omitempty"`
+	PreviousMLDSAKeys []json.RawMessage `json:"previous_ml_dsa_public_keys,omitempty"`
 }
+
+const keyStateVersion = 2
 
 func newKeyState() (keyState, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -37,7 +44,24 @@ func newKeyState() (keyState, error) {
 		return keyState{}, err
 	}
 	raw, err := json.Marshal(jose.JSONWebKey{Key: key})
-	return keyState{Version: 1, Secret: randomToken(), SigningKey: raw, PreviousKeys: []json.RawMessage{}}, err
+	if err != nil {
+		return keyState{}, err
+	}
+	return keyState{Version: 1, Secret: randomToken(), SigningKey: raw, PreviousKeys: []json.RawMessage{}}.upgrade()
+}
+
+// upgrade adds a new ML-DSA-44 key pair to version 1 state.
+func (s keyState) upgrade() (keyState, error) {
+	if s.Version != 1 {
+		return s, errors.New("only version 1 key state can be upgraded")
+	}
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		return s, err
+	}
+	raw, err := json.Marshal(jose.JSONWebKey{Key: key})
+	s.Version, s.MLDSASigningKey, s.PreviousMLDSAKeys = keyStateVersion, raw, []json.RawMessage{}
+	return s, err
 }
 
 func hasLegacyKeys(c Config) bool {
@@ -65,6 +89,14 @@ func LoadConfig(path, dataDir string, mode ConfigMode) (*Runtime, error) {
 		case InitializeKeys:
 			state, err = initializeKeyState(dataDir, r)
 		}
+	} else if err == nil && state.Version == 1 {
+		switch mode {
+		case CheckOnly:
+			// Validate the upgraded form without writing it.
+			state, err = state.upgrade()
+		case InitializeKeys:
+			state, err = initializeKeyState(dataDir, r)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("key state: %w", err)
@@ -75,14 +107,22 @@ func LoadConfig(path, dataDir string, mode ConfigMode) (*Runtime, error) {
 // Existing config keys are migration input, not a second source of truth. Refuse
 // a conflict rather than silently rotating keys or ignoring an operator's edit.
 func (s keyState) install(r *Runtime) (*Runtime, error) {
-	if s.Version != 1 {
+	if s.Version == 1 {
+		return nil, errors.New("keys.json version 1 needs a one-time upgrade; restart SoloID to apply it")
+	}
+	if s.Version != keyStateVersion {
 		return nil, errors.New("unsupported key state version")
 	}
 	next := *r
 	next.Config.Secret = s.Secret
 	next.Config.SigningKey = s.SigningKey
 	next.Config.PreviousKeys = s.PreviousKeys
+	next.Config.MLDSASigningKey = s.MLDSASigningKey
+	next.Config.PreviousMLDSAKeys = s.PreviousMLDSAKeys
 	if err := next.prepareKeys(); err != nil {
+		return nil, fmt.Errorf("invalid persisted keys: %w", err)
+	}
+	if err := next.prepareMLDSAKeys(); err != nil {
 		return nil, fmt.Errorf("invalid persisted keys: %w", err)
 	}
 	if hasLegacyKeys(r.Config) {
@@ -163,14 +203,24 @@ func initializeKeyState(dir string, r *Runtime) (keyState, error) {
 	defer unix.Flock(fd, unix.LOCK_UN)
 	// A concurrent initializer may have completed while we waited.
 	state, err := readKeyState(dir)
-	if !errors.Is(err, os.ErrNotExist) {
+	upgrading := err == nil && state.Version == 1
+	switch {
+	case upgrading:
+		if state, err = state.upgrade(); err != nil {
+			return keyState{}, err
+		}
+		// Never replace state that is invalid or conflicts with legacy config.
+		if _, err := state.install(r); err != nil {
+			return keyState{}, err
+		}
+	case !errors.Is(err, os.ErrNotExist):
 		return state, err
-	}
-	if hasLegacyKeys(r.Config) {
-		state = keyState{1, r.Config.Secret, r.Config.SigningKey, r.Config.PreviousKeys}
-	} else {
-		state, err = newKeyState()
-		if err != nil {
+	case hasLegacyKeys(r.Config):
+		if state, err = (keyState{Version: 1, Secret: r.Config.Secret, SigningKey: r.Config.SigningKey, PreviousKeys: r.Config.PreviousKeys}).upgrade(); err != nil {
+			return keyState{}, err
+		}
+	default:
+		if state, err = newKeyState(); err != nil {
 			return keyState{}, err
 		}
 	}
@@ -192,8 +242,13 @@ func initializeKeyState(dir string, r *Runtime) (keyState, error) {
 		return keyState{}, err
 	}
 	// Link publishes a complete file atomically, and cannot overwrite any file
-	// that appeared in the meantime (unlike rename).
-	if err := os.Link(file.Name(), filepath.Join(dir, "keys.json")); err != nil {
+	// that appeared in the meantime (unlike rename). An upgrade replaces the
+	// version 1 file it read under the lock, so rename is safe there.
+	publish := os.Link
+	if upgrading {
+		publish = os.Rename
+	}
+	if err := publish(file.Name(), filepath.Join(dir, "keys.json")); err != nil {
 		return keyState{}, err
 	}
 	directory, err := os.Open(dir)

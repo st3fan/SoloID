@@ -2,6 +2,7 @@ package soloid
 
 import (
 	"crypto"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -42,7 +43,7 @@ func fixture(t *testing.T) *Runtime {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.Secret, c.SigningKey = keys.Secret, keys.SigningKey
+		c.Secret, c.SigningKey, c.MLDSASigningKey = keys.Secret, keys.SigningKey, keys.MLDSASigningKey
 		c.Issuer = "http://localhost:3000"
 		c.Users = []User{{ID: "user-one", Email: "one@example.com", Name: "One User", PasswordHash: HashPassword(password)}, {ID: "user-two", Email: "two@example.com", Name: "Two User", PasswordHash: HashPassword("another strong password")}}
 		c.Clients = []Client{
@@ -67,6 +68,7 @@ func configCopy(t *testing.T, r *Runtime) Config {
 	if err = json.Unmarshal(data, &c); err != nil {
 		t.Fatal(err)
 	}
+	c.MLDSASigningKey, c.PreviousMLDSAKeys = r.Config.MLDSASigningKey, r.Config.PreviousMLDSAKeys
 	return c
 }
 func prepared(t *testing.T, c Config) *Runtime {
@@ -204,7 +206,8 @@ func TestOIDCFlowAndClaims(t *testing.T) {
 	}
 	w := b.request("GET", "/jwks.json", nil)
 	var keys jose.JSONWebKeySet
-	if json.Unmarshal(w.Body.Bytes(), &keys) != nil || len(keys.Keys) != 1 || !keys.Keys[0].IsPublic() {
+	// No client opts in to ML-DSA ID tokens, so only the RSA key is published.
+	if json.Unmarshal(w.Body.Bytes(), &keys) != nil || len(keys.Keys) != 1 || !keys.Keys[0].IsPublic() || keys.Keys[0].Algorithm != "RS256" {
 		t.Fatal("unsafe JWKS")
 	}
 	b.start(authParams("web"))
@@ -241,6 +244,35 @@ func TestOIDCFlowAndClaims(t *testing.T) {
 		t.Fatal(got)
 	}
 	status(t, b.request("GET", "/userinfo", nil, "Authorization", "Bearer "+tokens["id_token"].(string)), 401)
+	access, err := jwt.ParseSigned(tokens["access_token"].(string), []jose.SignatureAlgorithm{jose.MLDSA44})
+	if err != nil || access.Headers[0].KeyID != r.mldsaKey.KeyID {
+		t.Fatal("access token is not signed with the ML-DSA-44 key", err)
+	}
+	var accessPayload map[string]any
+	if err := access.UnsafeClaimsWithoutVerification(&accessPayload); err != nil {
+		t.Fatal(err)
+	}
+	// The same valid claims must be refused under any other algorithm or key.
+	foreign, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, signer := range map[string]struct {
+		key any
+		alg jose.SignatureAlgorithm
+	}{
+		"RS256 with signing key":     {r.key, jose.RS256},
+		"HS256 with cookie key":      {r.cookieKey, jose.HS256},
+		"ML-DSA-44 with foreign key": {jose.JSONWebKey{Key: foreign, KeyID: r.mldsaKey.KeyID}, jose.MLDSA44},
+	} {
+		forged, err := sign(signer.key, signer.alg, "at+jwt", accessPayload)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if w := b.request("GET", "/userinfo", nil, "Authorization", "Bearer "+forged); w.Code != 401 {
+			t.Fatalf("%s: status %d", name, w.Code)
+		}
+	}
 	a := authParams("public")
 	a.Set("scope", "openid offline_access")
 	minimal := b.tokens("public", a)
@@ -541,15 +573,17 @@ func TestRotationAndExpiredLogoutHints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.SigningKey = fresh.SigningKey
+	c.SigningKey, c.MLDSASigningKey = fresh.SigningKey, fresh.MLDSASigningKey
 	pub, _ := json.Marshal(r.JWKS.Keys[0])
 	c.PreviousKeys = []json.RawMessage{pub}
+	pqPub, _ := json.Marshal(r.mldsaKeys[0])
+	c.PreviousMLDSAKeys = []json.RawMessage{pqPub}
 	p.Reload(prepared(t, c))
 	status(t, b.request("GET", "/userinfo", nil, "Authorization", "Bearer "+tokens["access_token"].(string)), 200)
 	now = now.Add(6 * time.Minute)
 	q := url.Values{"client_id": {"web"}, "post_logout_redirect_uri": {"https://app.example.com/signed-out"}, "id_token_hint": {tokens["id_token"].(string)}}
 	status(t, b.request("GET", "/logout?"+q.Encode(), nil), 200)
-	c.PreviousKeys = nil
+	c.PreviousKeys, c.PreviousMLDSAKeys = nil, nil
 	p.Reload(prepared(t, c))
 	status(t, b.request("GET", "/userinfo", nil, "Authorization", "Bearer "+tokens["access_token"].(string)), 401)
 	status(t, b.request("GET", "/logout?"+q.Encode(), nil), 400)

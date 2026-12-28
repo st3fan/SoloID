@@ -1,9 +1,12 @@
 package soloid
 
 import (
+	"crypto/mldsa"
 	"encoding/json"
 	"strings"
 	"testing"
+
+	jose "github.com/go-jose/go-jose/v4"
 )
 
 func TestConfigRejectsUnsafeInput(t *testing.T) {
@@ -47,10 +50,45 @@ func TestConfigRejectsUnsafeInput(t *testing.T) {
 		})
 	}
 	raw, _ := json.Marshal(r.Config)
-	for name, raw := range map[string][]byte{"unknown field": append([]byte(`{"surprise":true,`), raw[1:]...), "trailing JSON": append(raw, []byte(` {}`)...)} {
+	pqKey, _ := json.Marshal(r.Config.MLDSASigningKey)
+	for name, raw := range map[string][]byte{"unknown field": append([]byte(`{"surprise":true,`), raw[1:]...), "trailing JSON": append(raw, []byte(` {}`)...), "ML-DSA key in config": append([]byte(`{"ml_dsa_signing_key":`+string(pqKey)+`,`), raw[1:]...)} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := ParseConfig(raw); err == nil {
 				t.Fatal("accepted invalid JSON")
+			}
+		})
+	}
+}
+func TestMLDSAKeysRejectUnsafeInput(t *testing.T) {
+	r := fixture(t)
+	other, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mldsa65, _ := json.Marshal(jose.JSONWebKey{Key: other})
+	public, _ := json.Marshal(r.mldsaKeys[0])
+	rsaKey := r.Config.SigningKey
+	cases := map[string]func(*Config){
+		"missing signing key":    func(c *Config) { c.MLDSASigningKey = nil },
+		"public signing key":     func(c *Config) { c.MLDSASigningKey = public },
+		"RSA signing key":        func(c *Config) { c.MLDSASigningKey = rsaKey },
+		"ML-DSA-65 signing key":  func(c *Config) { c.MLDSASigningKey = mldsa65 },
+		"private previous key":   func(c *Config) { c.PreviousMLDSAKeys = []json.RawMessage{c.MLDSASigningKey} },
+		"duplicate previous key": func(c *Config) { c.PreviousMLDSAKeys = []json.RawMessage{public} },
+		"too many previous keys": func(c *Config) {
+			for range 6 {
+				k, _ := mldsa.GenerateKey(mldsa.MLDSA44())
+				pub, _ := json.Marshal(jose.JSONWebKey{Key: k.PublicKey()})
+				c.PreviousMLDSAKeys = append(c.PreviousMLDSAKeys, pub)
+			}
+		},
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := configCopy(t, r)
+			change(&c)
+			if _, err := PrepareConfig(c); err == nil {
+				t.Fatal("accepted invalid ML-DSA keys")
 			}
 		})
 	}

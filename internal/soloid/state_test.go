@@ -86,6 +86,12 @@ func TestPersistentIdentity(t *testing.T) {
 				b = newBrowser(t, NewProvider(r, nil))
 				tokens = b.tokens("public", nil)
 				jwks = b.request("GET", "/jwks.json", nil).Body.Bytes()
+			} else {
+				// Legacy config has no ML-DSA key, so import creates one and access
+				// tokens issued before the upgrade stop working.
+				b.p = NewProvider(r, nil)
+				status(t, b.request("GET", "/userinfo", nil, "Authorization", "Bearer "+tokens["access_token"].(string)), 401)
+				tokens["access_token"] = newBrowser(t, b.p).tokens("public", nil)["access_token"]
 			}
 			statePath := filepath.Join(dataDir, "keys.json")
 			persisted, err := os.ReadFile(statePath)
@@ -191,7 +197,7 @@ func TestKeyStateFailsClosed(t *testing.T) {
 					dataDir += string(os.PathSeparator)
 				}
 			case "version":
-				os.WriteFile(statePath, bytes.Replace(original, []byte(`"version": 1`), []byte(`"version": 2`), 1), 0600)
+				os.WriteFile(statePath, bytes.Replace(original, []byte(`"version": 2`), []byte(`"version": 3`), 1), 0600)
 			case "invalid keys":
 				os.WriteFile(statePath, []byte(`{"version":1}`), 0600)
 			case "unknown field":
@@ -294,5 +300,68 @@ func TestCompetingKeyInitializers(t *testing.T) {
 	entries, err := os.ReadDir(dataDir)
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("expected only keys.json and lock: %v %v", entries, err)
+	}
+}
+
+func TestVersionOneStateUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	path, dataDir := filepath.Join(dir, "config.json"), filepath.Join(dir, "data")
+	c := configCopy(t, fixture(t))
+	writeSettings(t, path, keyless(c))
+	v1 := keyState{Version: 1, Secret: c.Secret, SigningKey: c.SigningKey, PreviousKeys: []json.RawMessage{}}
+	if err := os.Mkdir(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dataDir, "keys.json")
+	data, _ := json.MarshalIndent(v1, "", "  ")
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A session and ID token from before the upgrade must survive it.
+	before := newBrowser(t, NewProvider(fixture(t), nil))
+	tokens := before.tokens("public", nil)
+
+	if _, err := LoadConfig(path, dataDir, RequireKeys); err == nil || !strings.Contains(err.Error(), "restart") {
+		t.Fatalf("reload accepted version 1 state: %v", err)
+	}
+	if r, err := LoadConfig(path, dataDir, CheckOnly); err != nil || r == nil {
+		t.Fatalf("check rejected version 1 state: %v", err)
+	}
+	if got, _ := os.ReadFile(statePath); !bytes.Equal(got, data) {
+		t.Fatal("reload or check rewrote version 1 state")
+	}
+	r, err := LoadConfig(path, dataDir, InitializeKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := readKeyState(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upgraded.Version != 2 || upgraded.Secret != v1.Secret || r.key.KeyID != fixture(t).key.KeyID || len(upgraded.PreviousKeys) != 0 || r.mldsaKey.KeyID == "" || r.mldsaKey.KeyID == fixture(t).mldsaKey.KeyID {
+		t.Fatal("upgrade did not keep existing keys and add a new ML-DSA key")
+	}
+	if entries, err := os.ReadDir(dataDir); err != nil || len(entries) != 2 {
+		t.Fatalf("expected only keys.json and lock: %v %v", entries, err)
+	}
+	b := newBrowser(t, NewProvider(r, nil))
+	b.cookies = before.cookies
+	a := authParams("public")
+	a.Set("prompt", "none")
+	if location(t, b.start(a)).Get("code") == "" {
+		t.Fatal("upgrade invalidated sessions")
+	}
+	if logoutClient(r, tokens["id_token"].(string)) != "public" {
+		t.Fatal("upgrade invalidated ID tokens")
+	}
+	status(t, b.request("GET", "/userinfo", nil, "Authorization", "Bearer "+b.tokens("public", nil)["access_token"].(string)), 200)
+	// Later starts reuse the upgraded state.
+	persisted, _ := os.ReadFile(statePath)
+	again, err := LoadConfig(path, dataDir, InitializeKeys)
+	if err != nil || again.mldsaKey.KeyID != r.mldsaKey.KeyID {
+		t.Fatal("restart changed the ML-DSA key", err)
+	}
+	if got, _ := os.ReadFile(statePath); !bytes.Equal(got, persisted) {
+		t.Fatal("restart rewrote upgraded state")
 	}
 }
