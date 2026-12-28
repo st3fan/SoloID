@@ -175,6 +175,33 @@ lock, or keys. Before first startup it can succeed with no state; that does not
 prove the data location is writable. SIGHUP requires valid existing state and
 never initializes missing keys; a failed reload keeps the previous live runtime.
 
+### Post-quantum readiness
+
+A future quantum computer could break RSA, so it could forge RS256 ID tokens
+from SoloID's public key. That risk starts only once such a computer exists,
+because tokens expire within minutes. SoloID's other cryptography (HS256
+cookies with a 256-bit key, Argon2id hashes, SHA-256 PKCE, and 256-bit random
+secrets) stays secure against known quantum attacks.
+
+- **Access tokens** already use post-quantum ML-DSA-44. Apps are unaffected.
+- **ID tokens** use RS256 until you opt an app in with
+  `"id_token_signed_response_alg": "ML-DSA-44"`. Before you do:
+  - Confirm the app's OIDC or JWT library verifies ML-DSA-44 (RFC 9964). Many
+    do not yet, including `coreos/go-oidc`, PyJWT, and Auth0's libraries.
+  - Check **every** app, not only the one you opt in. The first opt-in adds an
+    ML-DSA key (`"kty": "AKP"`) to the shared JWKS, and an app that fails on
+    unknown key types may stop accepting all SoloID ID tokens.
+  - Expect larger ID tokens: about 3.6 KB instead of 0.7 KB. Apps that store the
+    ID token in a cookie can exceed the 4 KB browser cookie limit.
+  - Opt the app back out by removing the setting; reload applies it.
+- **Transport** is the only place where traffic recorded today could be
+  decrypted later, including passwords and tokens. TLS terminates at your
+  proxy, so use a proxy that negotiates hybrid post-quantum key exchange
+  (`X25519MLKEM768`). Caddy 2.10 or newer, and nginx built with OpenSSL 3.5
+  or newer, do this by default unless their config sets its own curve list.
+  Check with `openssl s_client -connect id.example.com:443 -groups X25519MLKEM768`
+  (OpenSSL 3.5 or newer), which prints `Negotiated TLS1.3 group: X25519MLKEM768`.
+
 ## Configure an app
 
 Discovery: `https://id.example.com/.well-known/openid-configuration`.

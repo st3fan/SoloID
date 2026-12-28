@@ -25,7 +25,7 @@ automatically into a separate persistent file on first startup.
 | HTTP | Standard-library `net/http` with bounded bodies and server timeouts |
 | HTML | Server-rendered `html/template`; contextual escaping, no browser JavaScript |
 | Styling | One plain CSS stylesheet preserving the existing design, embedded with `go:embed` |
-| JWTs / JWKS | `go-jose/v4`, RS256 signatures |
+| JWTs / JWKS | `go-jose/v4`: RS256 ID tokens by default, opt-in ML-DSA-44 ID tokens, ML-DSA-44 access tokens |
 | Passwords | `golang.org/x/crypto/argon2`, interoperable Argon2id PHC strings |
 | Configuration | Typed structs and `encoding/json`, unknown-field rejection and explicit validation |
 | Login failure counter | Bounded mutex-protected email counters and per-email gates |
@@ -173,10 +173,13 @@ Only HTTPS and HTTP localhost callbacks are supported, not custom native schemes
 `internal/soloid/state.go` owns loading and initializing `/data/keys.json`:
 
 - Validate all config settings and any complete legacy key material before writes.
-- State schema: `version: 1`, `secret` (canonical base64url of 32 random bytes),
-  `signing_key` (complete RSA private JWK, generated at 2048 bits), and
-  `previous_public_keys` (at most five distinct public RSA JWKs). Derive each `kid`
-  from its RFC 7638 SHA-256 thumbprint; JWKS never exports private components.
+- State schema: `version: 2`, `secret` (canonical base64url of 32 random bytes),
+  `signing_key` (complete RSA private JWK, generated at 2048 bits),
+  `previous_public_keys` (at most five distinct public RSA JWKs),
+  `ml_dsa_signing_key` (ML-DSA-44 private AKP JWK, RFC 9964), and
+  `previous_ml_dsa_public_keys` (at most five). Derive each `kid` from its
+  RFC 7638 SHA-256 thumbprint; JWKS never exports private components. Startup
+  upgrades `version: 1` state once by adding an ML-DSA key, keeping all others.
 - If state is missing on startup, create a private 0700 directory if needed,
   acquire an OS-released exclusive file lock, and recheck for existing state.
   Generate keys only when still absent. With legacy config keys, import them
@@ -253,8 +256,9 @@ the supported runtime platforms are Linux and macOS.
    with Basic/Post secret or `none` for public clients. Atomically consume the code
    and validate expiry, client, exact callback, PKCE verifier, user, and current
    app authorization. Reject replay, including concurrent exchange attempts.
-6. Sign an RS256 ID token (`JWT` type, client audience) and access token (`at+jwt`
-   type, `/userinfo` audience). Never accept one token type as the other.
+6. Sign an ID token (`JWT` type, client audience; RS256, or ML-DSA-44 for clients
+   that opt in) and an ML-DSA-44 access token (`at+jwt` type, `/userinfo`
+   audience). Never accept one token type as the other.
 7. `/userinfo` verifies the token and current config. Expose `email` and
    `email_verified` only for the email scope; `name` only for profile. Always `sub`.
 
