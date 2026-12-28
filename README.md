@@ -129,6 +129,7 @@ CLI outputs. There are no key fields to fill in. Unknown config fields are rejec
 | `clients[].redirect_uris` | Exact HTTPS callback URLs, or HTTP localhost for development. No wildcards, fragments, or URL credentials. |
 | `clients[].post_logout_redirect_uris` | Optional exact return URLs after logout. |
 | `clients[].allowed_users` | Optional list of **user IDs**, not emails. Omit or use `null` for all configured users; `[]` denies everyone. |
+| `clients[].id_token_signed_response_alg` | Optional. `RS256` (default) or post-quantum `ML-DSA-44`. Set `ML-DSA-44` only for apps whose OIDC library verifies it. |
 
 At least one user and client are required. All apps are owner-approved; there is
 no consent UI. Rate limits are deliberately not configurable.
@@ -182,7 +183,10 @@ Discovery: `https://id.example.com/.well-known/openid-configuration`.
 - Scopes: `openid`, optionally `email` and `profile`.
 - Client authentication: `client_secret_basic`, `client_secret_post`, or `none`
   for public clients.
-- ID tokens use RS256, last 5 minutes, and include `auth_time` and the requested
+- ID tokens use RS256, or ML-DSA-44 for apps configured with
+  `id_token_signed_response_alg`. SoloID publishes its ML-DSA keys in JWKS and
+  lists `ML-DSA-44` in discovery only while at least one app uses it. Logout
+  accepts hints signed with either algorithm. ID tokens last 5 minutes, and include `auth_time` and the requested
   nonce. Access tokens last 15 minutes, are signed with post-quantum ML-DSA-44,
   and are **only for SoloID's `/userinfo`**, not general-purpose credentials for
   your APIs. Apps should treat them as opaque.

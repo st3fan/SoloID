@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 )
 
@@ -165,7 +166,7 @@ func (p *Provider) route(w http.ResponseWriter, req *http.Request, r *Runtime) e
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 		_, _ = w.Write(stylesheet)
 	case "GET /.well-known/openid-configuration":
-		jsonResponse(w, 200, discovery(r.Config.Issuer))
+		jsonResponse(w, 200, discovery(r))
 	case "GET /jwks.json":
 		jsonResponse(w, 200, r.JWKS)
 	case "GET /authorize":
@@ -183,7 +184,12 @@ func (p *Provider) route(w http.ResponseWriter, req *http.Request, r *Runtime) e
 	}
 	return nil
 }
-func discovery(issuer string) map[string]any {
+func discovery(r *Runtime) map[string]any {
+	issuer := r.Config.Issuer
+	algs := []string{string(jose.RS256)}
+	if r.mldsaOptIn() {
+		algs = append(algs, string(jose.MLDSA44))
+	}
 	return map[string]any{
 		"issuer":                                         issuer,
 		"authorization_endpoint":                         issuer + "/authorize",
@@ -195,7 +201,7 @@ func discovery(issuer string) map[string]any {
 		"response_modes_supported":                       []string{"query"},
 		"grant_types_supported":                          []string{"authorization_code"},
 		"subject_types_supported":                        []string{"public"},
-		"id_token_signing_alg_values_supported":          []string{"RS256"},
+		"id_token_signing_alg_values_supported":          algs,
 		"scopes_supported":                               []string{"openid", "email", "profile"},
 		"code_challenge_methods_supported":               []string{"S256"},
 		"token_endpoint_auth_methods_supported":          []string{"client_secret_basic", "client_secret_post", "none"},

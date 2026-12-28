@@ -365,3 +365,20 @@ func TestVersionOneStateUpgrade(t *testing.T) {
 		t.Fatal("restart rewrote upgraded state")
 	}
 }
+
+func TestLegacyKeysWithMLDSAClient(t *testing.T) {
+	dir := t.TempDir()
+	path, dataDir := filepath.Join(dir, "config.json"), filepath.Join(dir, "data")
+	c := configCopy(t, fixture(t))
+	c.Clients[2].IDTokenAlg = "ML-DSA-44"
+	writeSettings(t, path, c) // Legacy RSA keys and secret remain in config.
+	for _, mode := range []ConfigMode{InitializeKeys, RequireKeys, CheckOnly} {
+		r, err := LoadConfig(path, dataDir, mode)
+		if err != nil {
+			t.Fatalf("mode %d rejected matching legacy keys: %v", mode, err)
+		}
+		if len(r.JWKS.Keys) != 2 || r.JWKS.Keys[0].KeyID != fixture(t).key.KeyID || r.JWKS.Keys[1].KeyID != r.mldsaKey.KeyID {
+			t.Fatal("JWKS does not hold the imported RSA key and the new ML-DSA key")
+		}
+	}
+}

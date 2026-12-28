@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	jose "github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/st3fan/soloid/internal/soloid"
 	"golang.org/x/oauth2"
 )
@@ -74,6 +76,7 @@ func TestBinaryIntegration(t *testing.T) {
 	config.Clients[0].ID = "web"
 	config.Clients[0].SecretHash = secrets["client_secret_hash"]
 	config.Clients[0].RedirectURIs = []string{"https://app.example.com/callback"}
+	config.Clients = append(config.Clients, soloid.Client{ID: "pq", Public: true, RedirectURIs: []string{"https://pq.example.com/callback"}, IDTokenAlg: "ML-DSA-44"})
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -248,6 +251,54 @@ func TestBinaryIntegration(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "text/css") {
 		t.Fatal("embedded styles unavailable")
+	}
+	// go-oidc verified the RS256 ID token above with an AKP key in JWKS. It cannot
+	// verify ML-DSA, so check the ML-DSA client's ID token through discovery and
+	// JWKS with go-jose.
+	var metadata struct {
+		JWKSURI string   `json:"jwks_uri"`
+		Algs    []string `json:"id_token_signing_alg_values_supported"`
+	}
+	if err := provider.Claims(&metadata); err != nil || fmt.Sprint(metadata.Algs) != "[RS256 ML-DSA-44]" {
+		t.Fatalf("discovery algorithms: %v %v", err, metadata.Algs)
+	}
+	pqOAuth := oauth2.Config{ClientID: "pq", Endpoint: provider.Endpoint(), RedirectURL: "https://pq.example.com/callback", Scopes: []string{"openid"}}
+	pqOAuth.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+	pqVerifier := oauth2.GenerateVerifier()
+	resp, err = browser.Get(pqOAuth.AuthCodeURL("pq-state", oauth2.S256ChallengeOption(pqVerifier), oidc.Nonce("pq-nonce")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	pqCallback, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || pqCallback.Host != "pq.example.com" || pqCallback.Query().Get("code") == "" {
+		t.Fatalf("ML-DSA client authorization: %d %s", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	pqTokens, err := pqOAuth.Exchange(ctx, pqCallback.Query().Get("code"), oauth2.VerifierOption(pqVerifier))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = client.Get(metadata.JWKSURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keySet jose.JSONWebKeySet
+	err = json.NewDecoder(resp.Body).Decode(&keySet)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqToken, err := jwt.ParseSigned(pqTokens.Extra("id_token").(string), []jose.SignatureAlgorithm{jose.MLDSA44})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqKeys := keySet.Key(pqToken.Headers[0].KeyID)
+	var pqClaims struct {
+		jwt.Claims
+		Nonce string `json:"nonce"`
+	}
+	if len(pqKeys) != 1 || pqToken.Claims(pqKeys[0].Key, &pqClaims) != nil || pqClaims.Nonce != "pq-nonce" || pqClaims.ValidateWithLeeway(jwt.Expected{Issuer: issuer, AnyAudience: jwt.Audience{"pq"}, Subject: "test-user", Time: time.Now()}, 0) != nil {
+		t.Fatal("ML-DSA ID token did not verify through discovery and JWKS")
 	}
 	// A real process restart preserves cookies, tokens, public keys and key bytes.
 	getJWKS := func() []byte {
