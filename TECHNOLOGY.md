@@ -5,7 +5,7 @@
 - Go 1.27 or newer, with dependencies pinned in `go.mod` and `go.sum`.
 - Standard-library `net/http` for the OpenID Connect provider and `flag` for the CLI. The same executable serves HTTP and provides operator commands.
 - Server-rendered `html/template` pages and plain CSS embedded with `go:embed`. No browser JavaScript, Node runtime, frontend framework, or CSS compilation step.
-- `go-jose/v4` for RSA JWKs and RS256 JWTs, `x/crypto/argon2` for password and confidential-client secret hashes, and `x/term` for hidden CLI password entry.
+- `go-jose/v4` for JWKs and JWTs: RS256 (RSA-2048) ID tokens, post-quantum ML-DSA-44 (RFC 9964, Go `crypto/mldsa`) access tokens, and HS256 signed cookies. `x/crypto/argon2` for password and confidential-client secret hashes, and `x/term` for hidden CLI password entry.
 - Typed JSON configuration with explicit validation and unknown-field rejection. No database or external authentication, session, or rate-limiter service.
 
 ## Packaging and distribution

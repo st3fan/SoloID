@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/hkdf"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
@@ -49,6 +50,9 @@ type Config struct {
 	SessionTTL   string            `json:"session_ttl"`
 	Users        []User            `json:"users"`
 	Clients      []Client          `json:"clients"`
+	// ML-DSA keys exist only in keys.json; config.json cannot set them.
+	MLDSASigningKey   json.RawMessage   `json:"-"`
+	PreviousMLDSAKeys []json.RawMessage `json:"-"`
 }
 
 // Runtime is immutable once installed in a Provider.
@@ -61,6 +65,8 @@ type Runtime struct {
 	cookieKey  []byte
 	key        jose.JSONWebKey
 	JWKS       jose.JSONWebKeySet
+	mldsaKey   jose.JSONWebKey   // Signs access tokens.
+	mldsaKeys  []jose.JSONWebKey // Current and retained public keys; not yet published.
 	dummyHash  string
 }
 
@@ -128,6 +134,9 @@ func PrepareConfig(c Config) (*Runtime, error) {
 	if err := r.prepareKeys(); err != nil {
 		return nil, err
 	}
+	if err := r.prepareMLDSAKeys(); err != nil {
+		return nil, err
+	}
 	return r, nil
 }
 
@@ -137,8 +146,15 @@ func prepareSettings(c Config) (*Runtime, error) {
 	if err != nil {
 		return nil, errors.New("invalid configuration")
 	}
+	mldsaKey, previousMLDSA := c.MLDSASigningKey, c.PreviousMLDSAKeys
 	if err = json.Unmarshal(data, &c); err != nil {
 		return nil, err
+	}
+	// json:"-" keeps ML-DSA keys out of config.json, so copy them separately.
+	c.MLDSASigningKey = slices.Clone(mldsaKey)
+	c.PreviousMLDSAKeys = make([]json.RawMessage, len(previousMLDSA))
+	for i, raw := range previousMLDSA {
+		c.PreviousMLDSAKeys[i] = slices.Clone(raw)
 	}
 	u, err := url.Parse(c.Issuer)
 	if err != nil || !validURL(c.Issuer) || c.Issuer != urlOrigin(u) || u.RawQuery != "" || u.ForceQuery {
@@ -230,6 +246,63 @@ func (r *Runtime) prepareKeys() error {
 	}
 	r.cookieKey, err = hkdf.Key(sha256.New, secret, nil, "soloid:cookie:v1", 32)
 	return err
+}
+
+func (r *Runtime) prepareMLDSAKeys() error {
+	c := r.Config
+	if len(c.PreviousMLDSAKeys) > 5 {
+		return errors.New("at most five previous ML-DSA public keys")
+	}
+	key, err := parseMLDSAKey(c.MLDSASigningKey, true)
+	if err != nil {
+		return err
+	}
+	r.mldsaKey = key
+	r.mldsaKeys = []jose.JSONWebKey{key.Public()}
+	for _, raw := range c.PreviousMLDSAKeys {
+		key, err := parseMLDSAKey(raw, false)
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(r.mldsaKeys, func(k jose.JSONWebKey) bool { return k.KeyID == key.KeyID }) {
+			return errors.New("duplicate ML-DSA signing key")
+		}
+		r.mldsaKeys = append(r.mldsaKeys, key)
+	}
+	return nil
+}
+
+// parseMLDSAKey accepts only ML-DSA-44 AKP JWKs (RFC 9964).
+func parseMLDSAKey(raw json.RawMessage, private bool) (jose.JSONWebKey, error) {
+	var key jose.JSONWebKey
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || json.Unmarshal(raw, &key) != nil {
+		return key, errors.New("invalid ML-DSA JWK")
+	}
+	var pub *mldsa.PublicKey
+	if private {
+		k, ok := key.Key.(*mldsa.PrivateKey)
+		if !ok || len(fields["priv"]) == 0 {
+			return key, errors.New("ml_dsa_signing_key must be a complete ML-DSA private JWK")
+		}
+		pub = k.PublicKey()
+	} else {
+		var ok bool
+		if pub, ok = key.Key.(*mldsa.PublicKey); !ok || fields["priv"] != nil {
+			return key, errors.New("previous ML-DSA keys must be public ML-DSA JWKs")
+		}
+	}
+	if pub.Parameters() != mldsa.MLDSA44() {
+		return key, errors.New("ML-DSA keys must use ML-DSA-44")
+	}
+	thumbprint, err := key.Thumbprint(crypto.SHA256)
+	if err != nil {
+		return key, err
+	}
+	key.KeyID = base64.RawURLEncoding.EncodeToString(thumbprint)
+	key.Algorithm = string(jose.MLDSA44)
+	key.Use = "sig"
+	return key, nil
 }
 
 func parseKey(raw json.RawMessage, private bool) (jose.JSONWebKey, error) {

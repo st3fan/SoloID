@@ -128,7 +128,7 @@ func issueTokens(r *Runtime, code authorizationCode, u *User, now time.Time) (ma
 	if err != nil {
 		return nil, err
 	}
-	accessToken, err := sign(r.key, jose.RS256, "at+jwt", map[string]any{"iss": r.Config.Issuer, "aud": r.Config.Issuer + "/userinfo", "sub": u.ID, "iat": now.Unix(), "exp": now.Add(15 * time.Minute).Unix(), "scope": code.Scope, "client_id": code.ClientID, "cv": code.CV})
+	accessToken, err := sign(r.mldsaKey, jose.MLDSA44, "at+jwt", map[string]any{"iss": r.Config.Issuer, "aud": r.Config.Issuer + "/userinfo", "sub": u.ID, "iat": now.Unix(), "exp": now.Add(15 * time.Minute).Unix(), "scope": code.Scope, "client_id": code.ClientID, "cv": code.CV})
 	if err != nil {
 		return nil, err
 	}
@@ -142,26 +142,28 @@ type accessClaims struct {
 	CV       string `json:"cv"`
 }
 
-func verifyRSA(r *Runtime, value, kind string, out any) error {
+// verifyJWT accepts only alg, and only a key from keys with the token's kid.
+func verifyJWT(value, kind string, alg jose.SignatureAlgorithm, keys []jose.JSONWebKey, out any) error {
 	if len(value) > 8192 {
 		return errors.New("token too large")
 	}
-	token, err := jwt.ParseSigned(value, []jose.SignatureAlgorithm{jose.RS256})
+	token, err := jwt.ParseSigned(value, []jose.SignatureAlgorithm{alg})
 	if err != nil {
 		return err
 	}
 	if len(token.Headers) != 1 || token.Headers[0].ExtraHeaders[jose.HeaderType] != kind {
 		return errors.New("wrong token type")
 	}
-	keys := r.JWKS.Key(token.Headers[0].KeyID)
-	if len(keys) != 1 {
+	i := slices.IndexFunc(keys, func(k jose.JSONWebKey) bool { return k.KeyID == token.Headers[0].KeyID })
+	if i < 0 {
 		return errors.New("unknown signing key")
 	}
-	return token.Claims(keys[0].Key, out)
+	return token.Claims(keys[i].Key, out)
 }
 func verifyAccess(r *Runtime, value string, now time.Time) (*accessClaims, error) {
 	var c accessClaims
-	if err := verifyRSA(r, value, "at+jwt", &c); err != nil {
+	// RS256 access tokens from before ML-DSA signing are rejected; they expire within 15 minutes.
+	if err := verifyJWT(value, "at+jwt", jose.MLDSA44, r.mldsaKeys, &c); err != nil {
 		return nil, err
 	}
 	if c.Subject == "" || c.Expiry == nil || c.IssuedAt == nil || !now.Before(c.Expiry.Time()) || c.Scope == "" || c.ClientID == "" || c.CV == "" {
@@ -172,7 +174,7 @@ func verifyAccess(r *Runtime, value string, now time.Time) (*accessClaims, error
 func logoutClient(r *Runtime, value string) string {
 	var c jwt.Claims
 	// Expired ID tokens are hints, not authentication. Confirmation is still required.
-	if verifyRSA(r, value, "JWT", &c) != nil || c.Issuer != r.Config.Issuer || c.Subject == "" || len(c.Audience) != 1 || r.clients[c.Audience[0]] == nil {
+	if verifyJWT(value, "JWT", jose.RS256, r.JWKS.Keys, &c) != nil || c.Issuer != r.Config.Issuer || c.Subject == "" || len(c.Audience) != 1 || r.clients[c.Audience[0]] == nil {
 		return ""
 	}
 	return c.Audience[0]

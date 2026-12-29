@@ -46,7 +46,7 @@ func TestBinaryIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"signing_key"`, `"secret"`, `"previous_public_keys"`} {
+	for _, field := range []string{`"signing_key"`, `"secret"`, `"previous_public_keys"`, `"ml_dsa_signing_key"`} {
 		if bytes.Contains(initial, []byte(field)) {
 			t.Fatal("init exposed app-managed keys")
 		}
