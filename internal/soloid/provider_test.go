@@ -201,7 +201,7 @@ func TestOIDCFlowAndClaims(t *testing.T) {
 	r := fixture(t)
 	b := newBrowser(t, NewProvider(r, nil))
 	d := jsonBody(t, b.request("GET", "/.well-known/openid-configuration", nil))
-	if d["issuer"] != r.Config.Issuer || fmt.Sprint(d["grant_types_supported"]) != "[authorization_code]" || fmt.Sprint(d["code_challenge_methods_supported"]) != "[S256]" {
+	if d["issuer"] != r.Config.Issuer || fmt.Sprint(d["grant_types_supported"]) != "[authorization_code]" || fmt.Sprint(d["code_challenge_methods_supported"]) != "[S256]" || fmt.Sprint(d["id_token_signing_alg_values_supported"]) != "[RS256]" {
 		t.Fatal(d)
 	}
 	w := b.request("GET", "/jwks.json", nil)
@@ -285,6 +285,43 @@ func TestOIDCFlowAndClaims(t *testing.T) {
 		t.Fatal(got)
 	}
 	status(t, b.request("POST", "/userinfo", url.Values{"access_token": {minimal["access_token"].(string)}}, "Authorization", "Bearer "+minimal["access_token"].(string)), 400)
+}
+func TestMLDSAIDTokenOptIn(t *testing.T) {
+	c := configCopy(t, fixture(t))
+	c.Clients[1].IDTokenAlg = "ML-DSA-44" // "public"; "web" keeps the RS256 default.
+	r := prepared(t, c)
+	b := newBrowser(t, NewProvider(r, nil))
+	d := jsonBody(t, b.request("GET", "/.well-known/openid-configuration", nil))
+	if fmt.Sprint(d["id_token_signing_alg_values_supported"]) != "[RS256 ML-DSA-44]" {
+		t.Fatal(d["id_token_signing_alg_values_supported"])
+	}
+	raw := b.request("GET", "/jwks.json", nil).Body.Bytes()
+	var keys jose.JSONWebKeySet
+	if err := json.Unmarshal(raw, &keys); err != nil || len(keys.Keys) != 2 || strings.Contains(string(raw), `"priv"`) || strings.Contains(string(raw), `"d"`) {
+		t.Fatalf("unsafe JWKS: %v %s", err, raw)
+	}
+	published := keys.Key(r.mldsaKey.KeyID)
+	if len(published) != 1 || published[0].Algorithm != "ML-DSA-44" || !published[0].IsPublic() || !strings.Contains(string(raw), `"kty":"AKP"`) {
+		t.Fatalf("ML-DSA key not published as an AKP JWK: %s", raw)
+	}
+	// Verify the ID token as an app would: algorithm allowlist, then key by kid from JWKS.
+	tokens := b.tokens("public", nil)
+	token, err := jwt.ParseSigned(tokens["id_token"].(string), []jose.SignatureAlgorithm{jose.MLDSA44})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims jwt.Claims
+	if err := token.Claims(keys.Key(token.Headers[0].KeyID)[0].Key, &claims); err != nil || claims.Validate(jwt.Expected{Issuer: r.Config.Issuer, AnyAudience: jwt.Audience{"public"}, Subject: "user-one"}) != nil {
+		t.Fatal("ML-DSA ID token does not verify through JWKS", err)
+	}
+	if logoutClient(r, tokens["id_token"].(string)) != "public" {
+		t.Fatal("ML-DSA ID token rejected as a logout hint")
+	}
+	status(t, b.request("GET", "/userinfo", nil, "Authorization", "Bearer "+tokens["id_token"].(string)), 401)
+	// A client without the setting still receives RS256 ID tokens.
+	if _, err := jwt.ParseSigned(b.tokens("web", nil)["id_token"].(string), []jose.SignatureAlgorithm{jose.RS256}); err != nil {
+		t.Fatal("RS256 client received a different ID token algorithm", err)
+	}
 }
 func TestClientAuthenticationAndCodeBindings(t *testing.T) {
 	b := newBrowser(t, NewProvider(fixture(t), nil))

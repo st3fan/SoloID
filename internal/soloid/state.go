@@ -122,9 +122,7 @@ func (s keyState) install(r *Runtime) (*Runtime, error) {
 	if err := next.prepareKeys(); err != nil {
 		return nil, fmt.Errorf("invalid persisted keys: %w", err)
 	}
-	if err := next.prepareMLDSAKeys(); err != nil {
-		return nil, fmt.Errorf("invalid persisted keys: %w", err)
-	}
+	// Legacy config holds only RSA keys, so compare before ML-DSA keys join JWKS.
 	if hasLegacyKeys(r.Config) {
 		match := r.Config.Secret == s.Secret && r.key.KeyID == next.key.KeyID && len(r.JWKS.Keys) == len(next.JWKS.Keys)
 		for _, key := range r.JWKS.Keys {
@@ -133,6 +131,9 @@ func (s keyState) install(r *Runtime) (*Runtime, error) {
 		if !match {
 			return nil, errors.New("config keys differ from persisted keys; restore the matching state or remove legacy config key fields to use persisted keys")
 		}
+	}
+	if err := next.prepareMLDSAKeys(); err != nil {
+		return nil, fmt.Errorf("invalid persisted keys: %w", err)
 	}
 	return &next, nil
 }

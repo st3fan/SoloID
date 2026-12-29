@@ -40,6 +40,16 @@ type Client struct {
 	RedirectURIs []string `json:"redirect_uris"`
 	LogoutURIs   []string `json:"post_logout_redirect_uris,omitempty"`
 	AllowedUsers []string `json:"allowed_users"`
+	// IDTokenAlg is RS256 (the default) or the post-quantum ML-DSA-44.
+	IDTokenAlg string `json:"id_token_signed_response_alg,omitempty"`
+}
+
+func (c *Client) usesMLDSA() bool { return c != nil && c.IDTokenAlg == string(jose.MLDSA44) }
+
+// mldsaOptIn reports whether any client receives ML-DSA ID tokens. Only then are
+// ML-DSA keys published, because some apps reject a JWKS with unknown key types.
+func (r *Runtime) mldsaOptIn() bool {
+	return slices.ContainsFunc(r.Config.Clients, func(c Client) bool { return c.usesMLDSA() })
 }
 
 type Config struct {
@@ -66,7 +76,7 @@ type Runtime struct {
 	key        jose.JSONWebKey
 	JWKS       jose.JSONWebKeySet
 	mldsaKey   jose.JSONWebKey   // Signs access tokens.
-	mldsaKeys  []jose.JSONWebKey // Current and retained public keys; not yet published.
+	mldsaKeys  []jose.JSONWebKey // Current and retained public keys; in JWKS only on opt-in.
 	dummyHash  string
 }
 
@@ -206,6 +216,9 @@ func prepareSettings(c Config) (*Runtime, error) {
 				return nil, errors.New("invalid redirect URL: require exact HTTPS (or HTTP localhost), without fragments, credentials or wildcards")
 			}
 		}
+		if !slices.Contains([]string{"", string(jose.RS256), string(jose.MLDSA44)}, client.IDTokenAlg) {
+			return nil, errors.New("id_token_signed_response_alg must be RS256 or ML-DSA-44")
+		}
 		for _, id := range client.AllowedUsers {
 			if r.users[id] == nil {
 				return nil, errors.New("allowed_users must reference configured user IDs")
@@ -268,6 +281,9 @@ func (r *Runtime) prepareMLDSAKeys() error {
 			return errors.New("duplicate ML-DSA signing key")
 		}
 		r.mldsaKeys = append(r.mldsaKeys, key)
+	}
+	if r.mldsaOptIn() {
+		r.JWKS.Keys = append(r.JWKS.Keys, r.mldsaKeys...)
 	}
 	return nil
 }

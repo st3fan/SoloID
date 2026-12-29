@@ -124,7 +124,11 @@ func issueTokens(r *Runtime, code authorizationCode, u *User, now time.Time) (ma
 	id["aud"] = code.ClientID
 	id["iat"] = now.Unix()
 	id["exp"] = now.Add(5 * time.Minute).Unix()
-	idToken, err := sign(r.key, jose.RS256, "JWT", id)
+	key, alg := r.key, jose.RS256
+	if r.clients[code.ClientID].usesMLDSA() {
+		key, alg = r.mldsaKey, jose.MLDSA44
+	}
+	idToken, err := sign(key, alg, "JWT", id)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +178,8 @@ func verifyAccess(r *Runtime, value string, now time.Time) (*accessClaims, error
 func logoutClient(r *Runtime, value string) string {
 	var c jwt.Claims
 	// Expired ID tokens are hints, not authentication. Confirmation is still required.
-	if verifyJWT(value, "JWT", jose.RS256, r.JWKS.Keys, &c) != nil || c.Issuer != r.Config.Issuer || c.Subject == "" || len(c.Audience) != 1 || r.clients[c.Audience[0]] == nil {
+	invalid := verifyJWT(value, "JWT", jose.RS256, r.JWKS.Keys, &c) != nil && verifyJWT(value, "JWT", jose.MLDSA44, r.mldsaKeys, &c) != nil
+	if invalid || c.Issuer != r.Config.Issuer || c.Subject == "" || len(c.Audience) != 1 || r.clients[c.Audience[0]] == nil {
 		return ""
 	}
 	return c.Audience[0]

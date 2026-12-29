@@ -38,6 +38,9 @@ func TestConfigRejectsUnsafeInput(t *testing.T) {
 		"ttl overflow":         func(c *Config) { c.SessionTTL = "999999999999999999999d" },
 		"ttl too long":         func(c *Config) { c.SessionTTL = "31d" },
 		"no users":             func(c *Config) { c.Users = nil },
+		"HS256 ID tokens":      func(c *Config) { c.Clients[0].IDTokenAlg = "HS256" },
+		"unsigned ID tokens":   func(c *Config) { c.Clients[0].IDTokenAlg = "none" },
+		"ML-DSA-65 ID tokens":  func(c *Config) { c.Clients[0].IDTokenAlg = "ML-DSA-65" },
 	}
 	for name, change := range cases {
 		t.Run(name, func(t *testing.T) {

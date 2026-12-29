@@ -5,7 +5,7 @@
 - Go 1.27 or newer, with dependencies pinned in `go.mod` and `go.sum`.
 - Standard-library `net/http` for the OpenID Connect provider and `flag` for the CLI. The same executable serves HTTP and provides operator commands.
 - Server-rendered `html/template` pages and plain CSS embedded with `go:embed`. No browser JavaScript, Node runtime, frontend framework, or CSS compilation step.
-- `go-jose/v4` for JWKs and JWTs: RS256 (RSA-2048) ID tokens, post-quantum ML-DSA-44 (RFC 9964, Go `crypto/mldsa`) access tokens, and HS256 signed cookies. `x/crypto/argon2` for password and confidential-client secret hashes, and `x/term` for hidden CLI password entry.
+- `go-jose/v4` for JWKs and JWTs: RS256 (RSA-2048) ID tokens by default with per-client post-quantum ML-DSA-44 (RFC 9964, Go `crypto/mldsa`), ML-DSA-44 access tokens, and HS256 signed cookies. `x/crypto/argon2` for password and confidential-client secret hashes, and `x/term` for hidden CLI password entry.
 - Typed JSON configuration with explicit validation and unknown-field rejection. No database or external authentication, session, or rate-limiter service.
 
 ## Packaging and distribution
@@ -33,7 +33,7 @@
 
 - Format Go with `gofmt`; run `go vet ./...`, `go test -race ./... -count=1`, and `go run ./scripts/build` for application changes.
 - Run `bash scripts/compose-smoke.sh` for packaging and deployment changes. It builds and starts a disposable Compose deployment and must not overwrite operator configuration.
-- Keep HTTP security tests, concurrent replay/login tests, and real-process CLI/reload coverage. Use `coreos/go-oidc/v3` and `x/oauth2` to verify the full client flow through discovery and JWKS.
+- Keep HTTP security tests, concurrent replay/login tests, and real-process CLI/reload coverage. Use `coreos/go-oidc/v3` and `x/oauth2` to verify the full client flow through discovery and JWKS. go-oidc cannot verify ML-DSA yet, so ML-DSA ID tokens are verified through discovery and JWKS with `go-jose/v4` instead.
 - Preserve the security contract: mandatory PKCE S256, exact callback matching, CSRF/Origin checks, token-type separation, signed-cookie validation, bounded memory and password-hashing concurrency, and generic credential failures.
 - Key failed-login limits by normalized email, never by IP. Unknown users undergo the same Argon2id verification work using a dummy hash. Timing diagnostics are separate from deterministic CI assertions.
 
